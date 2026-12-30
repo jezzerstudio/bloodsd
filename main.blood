@@ -1,0 +1,401 @@
+namespace bloodsd
+
+// bloodsd: a tiny sd clone written in Blood (pre-alpha 0.0.28).
+// Find-and-replace over files or stdin. Default pattern language is an
+// honest regex subset (. * + ? [class] [^class] \d \w \s ^ $); -F makes
+// the pattern a fixed literal string. In regex mode the replacement
+// supports $0 (whole match) and $$ (a literal dollar sign). There are
+// no capture groups, alternation, or {m,n} yet.
+
+pub struct Atom {
+    kind: u8,
+    ch: u8,
+    neg: bool,
+    quant: u8,
+    ranges: Vec<u8>,
+}
+
+pub struct Pattern {
+    atoms: Vec<Atom>,
+    anchor_start: bool,
+    anchor_end: bool,
+    ignore_case: bool,
+}
+
+@derive(Copy)
+pub struct Span {
+    start: i64,
+    end: i64,
+}
+
+pub fn lower(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+pub fn is_digit(b: u8) -> bool { b >= 48u8 && b <= 57u8 }
+
+pub fn is_word(b: u8) -> bool {
+    is_digit(b) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8
+}
+
+pub fn is_space(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+pub fn atom_matches(a: Atom, b: u8, ignore_case: bool) -> bool {
+    let hit = match a.kind {
+        0u8 => if ignore_case { lower(b) == lower(a.ch) } else { b == a.ch },
+        1u8 => b != 10u8,
+        3u8 => is_digit(b),
+        4u8 => is_word(b),
+        5u8 => is_space(b),
+        _ => {
+            let bb = if ignore_case { lower(b) } else { b }
+            let found = false
+            let i: u64 = 0u64
+            while i + 1u64 < a.ranges.len() {
+                let lo = if ignore_case { lower(a.ranges[i]) } else { a.ranges[i] }
+                let hi = if ignore_case { lower(a.ranges[i + 1u64]) } else { a.ranges[i + 1u64] }
+                if bb >= lo && bb <= hi { found = true }
+                i += 2u64
+            }
+            found
+        },
+    }
+    if a.neg { !hit } else { hit }
+}
+
+pub fn match_here(p: Pattern, ti: u64, data: [u8], pos: u64, line_start: u64, line_end: u64) -> i64 {
+    if ti >= p.atoms.len() {
+        if p.anchor_end && pos != line_end { return -1i64 }
+        return pos.to_i64()
+    }
+    let a = p.atoms[ti]
+    if a.quant == 0u8 {
+        if pos < line_end && atom_matches(a, data[pos], p.ignore_case) {
+            return match_here(p, ti + 1u64, data, pos + 1u64, line_start, line_end)
+        }
+        return -1i64
+    }
+    let run: u64 = 0u64
+    while pos + run < line_end && atom_matches(a, data[pos + run], p.ignore_case) {
+        run += 1u64
+    }
+    let min_run: u64 = if a.quant == 2u8 { 1u64 } else { 0u64 }
+    let max_run: u64 = if a.quant == 3u8 && run > 1u64 { 1u64 } else { run }
+    let take = max_run
+    while true {
+        if take >= min_run {
+            let end = match_here(p, ti + 1u64, data, pos + take, line_start, line_end)
+            if end >= 0i64 { return end }
+        }
+        if take == 0u64 { return -1i64 }
+        take -= 1u64
+    }
+    -1i64
+}
+
+pub fn parse_pattern(text: str, ignore_case: bool, fixed: bool) -> Pattern {
+    let bytes: [u8] = text
+    let atoms: Vec<Atom> = []
+    let anchor_start = false
+    let anchor_end = false
+    let i: u64 = 0u64
+    if fixed {
+        while i < bytes.len() {
+            atoms.push(Atom { kind: 0u8, ch: bytes[i], neg: false, quant: 0u8, ranges: [] })
+            i += 1u64
+        }
+        return Pattern { atoms: move atoms, anchor_start: false, anchor_end: false, ignore_case: ignore_case }
+    }
+    if bytes.len() > 0u64 && bytes[0] == 94u8 { anchor_start = true; i = 1u64 }
+    while i < bytes.len() {
+        let c = bytes[i]
+        if c == 36u8 && i + 1u64 == bytes.len() {
+            anchor_end = true
+            i += 1u64
+            continue
+        }
+        let atom = Atom { kind: 0u8, ch: c, neg: false, quant: 0u8, ranges: [] }
+        if c == 46u8 {
+            atom.kind = 1u8
+            i += 1u64
+        } else if c == 92u8 && i + 1u64 < bytes.len() {
+            let e = bytes[i + 1u64]
+            if e == 100u8 { atom.kind = 3u8 }
+            else if e == 119u8 { atom.kind = 4u8 }
+            else if e == 115u8 { atom.kind = 5u8 }
+            else if e == 68u8 { atom.kind = 3u8; atom.neg = true }
+            else if e == 87u8 { atom.kind = 4u8; atom.neg = true }
+            else if e == 83u8 { atom.kind = 5u8; atom.neg = true }
+            else { atom.ch = e }
+            i += 2u64
+        } else if c == 91u8 {
+            atom.kind = 2u8
+            i += 1u64
+            if i < bytes.len() && bytes[i] == 94u8 { atom.neg = true; i += 1u64 }
+            let first = true
+            while i < bytes.len() && (bytes[i] != 93u8 || first) {
+                first = false
+                if i + 2u64 < bytes.len() && bytes[i + 1u64] == 45u8 && bytes[i + 2u64] != 93u8 {
+                    atom.ranges.push(bytes[i])
+                    atom.ranges.push(bytes[i + 2u64])
+                    i += 3u64
+                } else {
+                    atom.ranges.push(bytes[i])
+                    atom.ranges.push(bytes[i])
+                    i += 1u64
+                }
+            }
+            if i < bytes.len() { i += 1u64 }
+        } else {
+            i += 1u64
+        }
+        if i < bytes.len() {
+            let q = bytes[i]
+            if q == 42u8 { atom.quant = 1u8; i += 1u64 }
+            else if q == 43u8 { atom.quant = 2u8; i += 1u64 }
+            else if q == 63u8 { atom.quant = 3u8; i += 1u64 }
+        }
+        atoms.push(move atom)
+    }
+    Pattern { atoms: move atoms, anchor_start: anchor_start, anchor_end: anchor_end, ignore_case: ignore_case }
+}
+
+// Find the leftmost match at or after `from`, within one line at a time
+// (anchors ^ and $ bind to line boundaries). Span{-1,-1} = no match.
+pub fn find_from(p: Pattern, data: [u8], from: u64) -> Span {
+    let pos = from
+    while pos <= data.len() {
+        let line_start = pos
+        while line_start > 0u64 && data[line_start - 1u64] != 10u8 { line_start -= 1u64 }
+        let line_end = pos
+        while line_end < data.len() && data[line_end] != 10u8 { line_end += 1u64 }
+        if p.anchor_start && pos != line_start {
+            if line_end >= data.len() { break }
+            pos = line_end + 1u64
+            continue
+        }
+        let end = match_here(p, 0u64, data, pos, line_start, line_end)
+        if end >= 0i64 {
+            return Span { start: pos.to_i64(), end: end }
+        }
+        if pos >= data.len() { break }
+        pos += 1u64
+    }
+    Span { start: -1i64, end: -1i64 }
+}
+
+pub fn push_replacement(mut out: std.bytes.Bytes, replacement: str, matched: [u8], expand: bool) {
+    if !expand {
+        out.push_str(replacement)
+        return
+    }
+    let bytes: [u8] = replacement
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        if bytes[i] == 36u8 && i + 1u64 < bytes.len() && bytes[i + 1u64] == 48u8 {
+            out.push_bytes(matched)
+            i += 2u64
+        } else if bytes[i] == 36u8 && i + 1u64 < bytes.len() && bytes[i + 1u64] == 36u8 {
+            out.push_byte(36u8)
+            i += 2u64
+        } else {
+            out.push_byte(bytes[i])
+            i += 1u64
+        }
+    }
+}
+
+// Replace every non-overlapping match. Returns (new bytes, count).
+pub fn replace_all(p: Pattern, data: [u8], replacement: str, expand: bool) -> (Vec<u8>, u64) {
+    let out = std.bytes.Bytes.new()
+    let pos: u64 = 0u64
+    let count: u64 = 0u64
+    while pos <= data.len() {
+        let span = find_from(p, data, pos)
+        if span.start < 0i64 { break }
+        let start = span.start.to_u64()
+        let end = span.end.to_u64()
+        out.push_bytes(data[pos..start])
+        push_replacement(mut out, replacement, data[start..end], expand)
+        count += 1u64
+        if end > start {
+            pos = end
+        } else {
+            // Empty match: copy one byte verbatim and move past it.
+            if end < data.len() { out.push_byte(data[end]) }
+            pos = end + 1u64
+        }
+    }
+    if pos < data.len() {
+        out.push_bytes(data[pos..data.len()])
+    }
+    (out.into_vec(), count)
+}
+
+// Simple line preview: "- old" / "+ new" for each changed line.
+pub fn preview(path: str, before: [u8], after: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("--- ${path}\n+++ ${path} (bloodsd)\n")
+    let bi: u64 = 0u64
+    let ai: u64 = 0u64
+    let line_no: u64 = 1u64
+    while bi < before.len() || ai < after.len() {
+        let be = bi
+        while be < before.len() && before[be] != 10u8 { be += 1u64 }
+        let ae = ai
+        while ae < after.len() && after[ae] != 10u8 { ae += 1u64 }
+        let bline = before[bi..be]
+        let aline = after[ai..ae]
+        let same = bline.len() == aline.len()
+        if same {
+            let k: u64 = 0u64
+            while k < bline.len() {
+                if bline[k] != aline[k] { same = false; break }
+                k += 1u64
+            }
+        }
+        if !same {
+            out.push_str("@@ line ")
+            out.push_u64(line_no)
+            out.push_str(" @@\n- ")
+            out.push_bytes(bline)
+            out.push_str("\n+ ")
+            out.push_bytes(aline)
+            out.push_str("\n")
+        }
+        bi = if be < before.len() { be + 1u64 } else { be }
+        ai = if ae < after.len() { ae + 1u64 } else { ae }
+        line_no += 1u64
+        if bi >= before.len() && ai >= after.len() { break }
+    }
+    out.to_str() ?? ""
+}
+
+pub fn usage() -> str {
+    "bloodsd 0.1.0 -- a tiny sd clone written in Blood\nusage: bloodsd [OPTIONS] FIND REPLACE [FILE...]\n  -F, --fixed   FIND is a fixed literal string, not a regex\n  -i            ignore case\n  --in-place    rewrite FILEs in place (default for files: print a\n                -/+ preview of changed lines, change nothing)\n  -h, --help    this help\n  -V, --version version\nWith no FILE, reads stdin and writes the result to stdout.\nRegex subset: . * + ? [class] [^class] \\d \\w \\s ^ $ (line anchors).\nReplacement: $0 = whole match, $$ = literal $ (regex mode only).\nNo capture groups, alternation, or {m,n} yet.\n"
+}
+
+pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.os.Libc } fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let fixed = false
+        let ignore_case = false
+        let in_place = false
+        let positional: Vec<str> = []
+        let only_positional = false
+        let ai: u64 = 0u64
+        while ai < args.len() {
+            let a = args[ai].clone()
+            ai += 1u64
+            if only_positional || positional.len() >= 2u64 {
+                positional.push(a.clone())
+            } else if a == "--" {
+                only_positional = true
+            } else if a == "--help" || a == "-h" {
+                std.sys.Stdio.write_out(usage())?
+                return
+            } else if a == "--version" || a == "-V" {
+                std.sys.Stdio.write_out("bloodsd 0.1.0 (Blood 0.0.28)\n")?
+                return
+            } else if a == "-F" || a == "--fixed" {
+                fixed = true
+            } else if a == "-i" {
+                ignore_case = true
+            } else if a == "--in-place" {
+                in_place = true
+            } else if a.starts_with("-") && a.len() > 1u64 && positional.len() == 0u64 {
+                let bs: [u8] = a
+                let j: u64 = 1u64
+                while j < bs.len() {
+                    if bs[j] == 70u8 { fixed = true }
+                    else if bs[j] == 105u8 { ignore_case = true }
+                    else {
+                        std.sys.Stdio.eprintln("bloodsd: unknown flag ${a} (try --help)")
+                        std.os.exit(2u8)
+                    }
+                    j += 1u64
+                }
+            } else {
+                positional.push(a.clone())
+            }
+        }
+        if positional.len() < 2u64 {
+            std.sys.Stdio.eprintln(usage())
+            std.os.exit(2u8)
+        }
+        let find = positional[0].clone()
+        let replacement = positional[1].clone()
+        if find.len() == 0u64 {
+            std.sys.Stdio.eprintln("bloodsd: FIND must not be empty")
+            std.os.exit(2u8)
+        }
+        let pattern = parse_pattern(find, ignore_case, fixed)
+        if positional.len() == 2u64 {
+            let data = std.sys.Stdio.read_all_bytes(std.u64.MAX)?.into_vec()
+            let (result, _count) = replace_all(pattern, data, replacement, !fixed)
+            std.sys.Stdio.write_out(result)?
+            return
+        }
+        let exit_code: u8 = 0u8
+        let fi: u64 = 2u64
+        while fi < positional.len() {
+            let path = positional[fi].clone()
+            fi += 1u64
+            let read_result = try std.sys.Fs.read(path)
+            if read_result is .Err(_) {
+                std.sys.Stdio.eprintln("bloodsd: cannot read ${path}")
+                exit_code = 2u8
+                continue
+            }
+            let data = read_result.ok() ?? []
+            let (result, count) = replace_all(pattern, data, replacement, !fixed)
+            if in_place {
+                if count > 0u64 {
+                    let write_result = try std.sys.Fs.write_atomic(path, result)
+                    if write_result.is_err() {
+                        std.sys.Stdio.eprintln("bloodsd: cannot write ${path}")
+                        exit_code = 2u8
+                        continue
+                    }
+                }
+                std.sys.Stdio.eprintln("bloodsd: ${path}: ${count} replacement(s)")
+            } else if count > 0u64 {
+                std.sys.Stdio.write_out(preview(path, data, result))?
+            } else {
+                std.sys.Stdio.eprintln("bloodsd: ${path}: no matches")
+            }
+        }
+        if exit_code != 0u8 { std.os.exit(exit_code) }
+    }
+}
+
+test "fixed literal replace" {
+    let p = parse_pattern("a.c", false, true)
+    let (out, count) = replace_all(p, b"a.c abc a.c", "X", false)
+    assert count == 2u64
+    assert std.text.from_utf8(out)? == "X abc X"
+}
+
+test "regex replace with whole-match expansion" {
+    let p = parse_pattern("[0-9]+", false, false)
+    let (out, count) = replace_all(p, b"a12 b3", "[$0]", true)
+    assert count == 2u64
+    assert std.text.from_utf8(out)? == "a[12] b[3]"
+    let q = parse_pattern("^err", false, false)
+    let (out2, count2) = replace_all(q, b"err one\nxerr two\nerr three", "ERR", true)
+    assert count2 == 2u64
+    assert std.text.from_utf8(out2)? == "ERR one\nxerr two\nERR three"
+}
+
+test "ignore case and preview" {
+    let p = parse_pattern("hello", true, true)
+    let (out, count) = replace_all(p, b"Hello HELLO hello", "hi", false)
+    assert count == 3u64
+    assert std.text.from_utf8(out)? == "hi hi hi"
+    let text = preview("f.txt", b"one\ntwo\n", b"one\nTWO\n")
+    assert text.contains("- two")
+    assert text.contains("+ TWO")
+    assert !text.contains("one\n-")
+}

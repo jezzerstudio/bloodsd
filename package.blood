@@ -1,0 +1,6 @@
+Package {
+    name: "bloodsd"
+    version: "0.1.0"
+    entry: "bloodsd.main"
+    ffi: Ffi {}
+}
